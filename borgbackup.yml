@@ -1,0 +1,117 @@
+---
+- name: BORG-backup | Install and configure borgbackup, host backup
+  hosts: backup
+  become: true
+  tasks:
+    - name: Borg install
+      ansible.builtin.apt:
+        name: borgbackup
+        state: present
+        update_cache: yes
+
+    - name: Add user borg
+      ansible.builtin.user:
+        name: borg
+        shell: /bin/bash
+
+    - name: Change owner for dir backup
+      ansible.builtin.file:
+        path: /var/backup
+        state: directory
+        owner: borg
+        group: borg
+
+#    - name: Make ssh dir
+#      ansible.builtin.file:
+#        path: /home/borg/.ssh
+#        state: directory
+#        mode: '0700'
+
+#    - name: Make ssh authorized_keys
+#      ansible.builtin.file:
+#        path: /home/borg/.ssh/authorized_keys
+#        state: touch
+#        mode: '0600'
+
+    - name: Install pub key for borg
+#      ansible.builtin.shell: cat ansible_key.pub >> /home/borg/.ssh/authorized_keys
+      ansible.posix.authorized_key:
+        user: borg
+        state: present
+        key: "{{ lookup('ansible.builtin.file', 'ansible_key.pub') }}"
+
+- name: BORG-client | Install and configure borgbackup, host client
+  hosts: client
+  become: true
+  tasks:
+    - name: Borg install
+      ansible.builtin.apt:
+        name: borgbackup
+        state: present
+        update_cache: yes
+
+    - name: Make ssh dir
+      ansible.builtin.file:
+        path: /root/.ssh
+        state: directory
+        mode: '0700'
+
+    - name: Install pub key for borg
+      ansible.builtin.copy:
+        src: ansible_key
+        dest: /root/.ssh/id_ed25519
+        mode: '0600'
+
+    - name: Scan, make known_hosts
+      ansible.builtin.shell: ssh-keyscan 192.168.57.11 >> /root/.ssh/known_hosts
+
+    - name: Init borg repo
+      ansible.builtin.command:
+        cmd: borg init --encryption=repokey borg@192.168.57.11:/var/backup/
+      environment:
+        BORG_PASSPHRASE: "borg"
+
+    - name: Add service borg-backup
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/borg-backup.service
+        mode: '0644'
+        content: |
+          [Unit]
+          Description=Borg Backup
+          [Service]
+          Type=oneshot
+          Environment="BORG_PASSPHRASE=borg"
+          Environment=REPO=borg@192.168.57.11:/var/backup/
+          Environment=BACKUP_TARGET=/etc
+          ExecStart=/bin/borg create --stats ${REPO}::etc-{now:%%Y-%%m-%%d_%%H:%%M:%%S} ${BACKUP_TARGET}
+          ExecStart=/bin/borg check ${REPO}
+          ExecStart=/bin/borg prune --keep-daily 90 --keep-monthly 12 --keep-yearly 1 ${REPO}
+#        notify: Reload systemd
+
+    - name: Add timer borg-backup
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/borg-backup.timer
+        mode: '0644'
+        content: |
+          [Unit]
+          Description=Borg Backup
+          [Timer]
+          #OnUnitActiveSec=5min
+          OnBootSec=5min
+          OnUnitInactiveSec=5min
+          [Install]
+          WantedBy=timers.target
+#        notify: Reload systemd
+
+
+    - name: Enable and start timer
+      ansible.builtin.systemd:
+        name: borg-backup.timer
+        state: started
+        enabled: true
+        daemon_reload: true
+
+  handlers:
+    - name: Reload systemd
+      ansible.builtin.systemd:
+        daemon_reload: true
